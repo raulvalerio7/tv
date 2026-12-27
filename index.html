@@ -7,93 +7,164 @@
 <title>Pantalla</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0f1056; overflow: hidden; cursor: none; }
-  video { position: fixed; left: 0; top: 0; width: 100%; height: 100%; object-fit: contain; background: #0f1056; }
-  .aviso { position: fixed; left: 0; right: 0; text-align: center; font-family: Arial, sans-serif; font-weight: bold; color: #fcd529; }
+  video { position: fixed; left: 0; top: 0; width: 100%; height: 100%; }
+  .aviso { position: fixed; left: 0; right: 0; z-index: 2; text-align: center; font-family: Arial, sans-serif; font-weight: bold; color: #fcd529; }
   #carga { top: 45%; font-size: 4vw; }
   #sonido { top: 3%; display: none; }
   #sonido span { display: inline-block; padding: 1vw 2.4vw; font-size: 2.2vw; border-radius: 4vw; background: #fcd529; color: #0f1056; }
+  #detalle { bottom: 3%; font-size: 1.2vw; font-weight: normal; color: #aeb4ff; }
 </style>
 </head>
 <body>
-<video id="v" playsinline loop></video>
+<div id="caja"></div>
 <div id="carga" class="aviso">Cargando…</div>
 <div id="sonido" class="aviso"><span>Pulsa OK para activar el sonido</span></div>
+<div id="detalle" class="aviso"></div>
 <script>
-/* Reproduce un solo video en bucle. Lo baja completo a la memoria: no gasta datos en cada vuelta y sigue si se cae el internet.
-   Cada 10 minutos revisa version.json; si cambió, baja el video nuevo y lo pone al terminar la vuelta. JavaScript antiguo a propósito, por los navegadores de tele. */
+/* Reproduce los anuncios en bucle. Prueba dos modos y se queda con el que funcione en la tele:
+   1. «memoria»: baja el video una vez y lo entrega por partes (MediaSource). No gasta datos en cada vuelta y sigue sin internet.
+   2. «directo»: abre anuncios.mp4 por su enlace. Es el respaldo.
+   Cada 10 minutos revisa version.json; si cambió, pone el video nuevo al terminar la vuelta.
+   JavaScript antiguo a propósito, por los navegadores de tele. */
 (function () {
-  var REVISAR = 10 * 60 * 1000;
-  var v = document.getElementById('v'), carga = document.getElementById('carga'), sonido = document.getElementById('sonido');
-  var actual = null, url = null, siguiente = null, bajando = false, conSonido = false;
+  var PAGINA = 3, REVISAR = 10 * 60 * 1000, ESPERA = 15000;
+  var $ = function (i) { return document.getElementById(i); };
+  var datos = null, nuevos = null, bajando = false, v = null, modo = '', vivo = null, conSonido = false, turno = 0, notas = [];
+  var forzado = (/modo=(memoria|directo)/.exec(location.search) || [])[1];
 
+  function nota(t) { notas.push(t); if (notas.length > 4) { notas.shift(); } if ($('carga').style.display !== 'none') { $('detalle').textContent = notas.join(' · '); } }
   function pedir(ruta, tipo, listo, falla, avance) {
     var x = new XMLHttpRequest();
-    x.open('GET', ruta, true);
-    x.responseType = tipo;
+    x.open('GET', ruta, true); x.responseType = tipo;
     x.onload = function () { if (x.status >= 200 && x.status < 300) { listo(x.response); } else { falla(); } };
     x.onerror = falla;
     if (avance) { x.onprogress = function (e) { if (e.lengthComputable) { avance(Math.round(100 * e.loaded / e.total)); } }; }
     x.send();
   }
-  function reintentar() {
-    bajando = false;
-    if (!actual) { carga.textContent = 'Sin conexión. Reintentando…'; setTimeout(revisar, 15000); }
-  }
+  function recordado() { try { return localStorage.getItem('modo'); } catch (e) { return null; } }
+  function recordar(m) { try { localStorage.setItem('modo', m); } catch (e) {} }
+
+  /* ---------- revisar si hay video nuevo ---------- */
+  function sinRed() { bajando = false; if (!datos) { $('carga').textContent = 'Sin conexión. Reintentando…'; setTimeout(revisar, 15000); } }
   function revisar() {
-    if (bajando || siguiente) { return; }
+    if (bajando || nuevos) { return; }
     bajando = true;
     pedir('version.json?t=' + new Date().getTime(), 'text', function (texto) {
       var d;
-      try { d = JSON.parse(texto); } catch (e) { reintentar(); return; }
-      if (d.version === actual) { bajando = false; return; }
-      pedir(d.archivo + '?v=' + encodeURIComponent(d.version), 'blob', function (datos) {
-        bajando = false;
-        siguiente = { version: d.version, url: URL.createObjectURL(datos) };
-        if (actual) { v.loop = false; } else { poner(); }
-      }, reintentar, function (p) { if (!actual) { carga.textContent = 'Cargando ' + p + ' %'; } });
-    }, reintentar);
+      try { d = JSON.parse(texto); } catch (e) { sinRed(); return; }
+      if (d.pagina && d.pagina !== PAGINA && location.search.indexOf('p=' + d.pagina) < 0) { location.replace('?p=' + d.pagina); return; }
+      if (datos && d.version === datos.version) { bajando = false; return; }
+      function listo() { bajando = false; if (datos) { nuevos = d; if (modo === 'directo') { v.loop = false; } } else { datos = d; empezar(); } }
+      var elegido = forzado || modo || (recordado() === 'directo:' + PAGINA ? 'directo' : 'memoria');
+      if (elegido === 'directo' || !puedeMemoria(d)) { d.modo = 'directo'; listo(); return; }
+      d.modo = 'memoria';
+      pedir(d.video + '?v=' + d.version, 'arraybuffer', function (a) {
+        d.v = partir(a);
+        pedir(d.audio + '?v=' + d.version, 'arraybuffer', function (b) { d.a = partir(b); listo(); }, sinRed);
+      }, sinRed, function (p) { if (!datos) { $('carga').textContent = 'Cargando ' + p + ' %'; } });
+    }, sinRed);
   }
-  function poner() {
-    var viejo = url;
-    url = siguiente.url; actual = siguiente.version; siguiente = null;
-    v.loop = true; v.src = url;
-    carga.style.display = 'none';
-    tocar();
-    if (viejo) { setTimeout(function () { URL.revokeObjectURL(viejo); }, 5000); }
+  function puedeMemoria(d) {
+    return !!(window.MediaSource && MediaSource.isTypeSupported && MediaSource.isTypeSupported(tipoV(d)) && MediaSource.isTypeSupported(tipoA(d)));
   }
-  function tocar() {
-    v.muted = false;
-    var p = v.play();
-    if (p && p.then) {
-      p.then(function () { sonido.style.display = 'none'; }, function () {
-        if (!conSonido) { sonido.style.display = 'block'; }
-        v.muted = true; var q = v.play(); if (q && q.then) { q.then(null, function () {}); }
-      });
+  function tipoV(d) { return 'video/mp4; codecs="' + d.codecVideo + '"'; }
+  function tipoA(d) { return 'audio/mp4; codecs="' + d.codecAudio + '"'; }
+  /* Separa un MP4 fragmentado en su cabecera y sus partes (moof + mdat). */
+  function partir(b) {
+    var w = new DataView(b), i = 0, ini = 0, cab = 0, partes = [];
+    while (i + 8 <= b.byteLength) {
+      var n = w.getUint32(i), t = String.fromCharCode(w.getUint8(i + 4), w.getUint8(i + 5), w.getUint8(i + 6), w.getUint8(i + 7));
+      if (n < 8) { break; }
+      if (t === 'moov') { cab = i + n; }
+      if (t === 'moof') { ini = i; }
+      if (t === 'mdat') { partes.push(new Uint8Array(b, ini, i + n - ini)); }
+      i += n;
     }
+    return { cab: new Uint8Array(b, 0, cab), partes: partes };
   }
+
+  /* ---------- reproducir ---------- */
+  function empezar() {
+    var yo = ++turno, d = datos, inicio = new Date().getTime();
+    if (vivo) { clearInterval(vivo); }
+    if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} $('caja').innerHTML = ''; }
+    modo = d.modo;
+    v = document.createElement('video');
+    v.setAttribute('playsinline', ''); v.setAttribute('autoplay', '');
+    v.muted = !conSonido; if (!conSonido) { v.setAttribute('muted', ''); }
+    $('caja').appendChild(v);
+    var este = v, paso = null;
+    este.addEventListener('error', function () { if (yo === turno) { falla('error ' + (este.error ? este.error.code : '?')); } });
+    nota('modo ' + modo);
+    if (modo === 'memoria') { paso = porPartes(este, d, function (m) { if (yo === turno) { falla(m); } }); }
+    else {
+      este.loop = true; este.src = d.archivo + '?v=' + d.version;
+      este.addEventListener('ended', function () { if (yo === turno) { if (nuevos) { cambiar(); } else { este.currentTime = 0; tocar(este); } } });
+    }
+    tocar(este);
+    var ultimo = 0, movio = inicio, arranco = false, vuelta = 0;
+    vivo = setInterval(function () {
+      var ahora = new Date().getTime(), t = este.currentTime;
+      if (paso) { paso(); }
+      if (t !== ultimo) {
+        ultimo = t; movio = ahora;
+        if (!arranco && t > 0.2) { arranco = true; $('carga').style.display = 'none'; $('detalle').textContent = ''; if (!conSonido) { $('sonido').style.display = 'block'; } recordar(modo + ':' + PAGINA); }
+      }
+      if (modo === 'memoria') { var k = Math.floor(t / d.duracion); if (k > vuelta) { vuelta = k; if (nuevos) { cambiar(); return; } } }
+      if (este.paused && ahora - movio > 1500) { tocar(este); }
+      if (ahora - movio > ESPERA) { falla('sin avanzar, estado ' + este.readyState + '/' + este.networkState); }
+    }, 500);
+  }
+  function tocar(e) { var p; try { p = e.play(); } catch (x) { nota(x.name); } if (p && p.then) { p.then(null, function (x) { nota(x.name); if (x.name === 'NotAllowedError') { e.muted = true; } }); } }
+  function cambiar() { datos = nuevos; nuevos = null; empezar(); }
+  function falla(motivo) {
+    nota(motivo);
+    if (modo === 'memoria' && !forzado) { recordar('directo:' + PAGINA); datos.modo = 'directo'; datos.v = datos.a = null; empezar(); return; }
+    clearInterval(vivo); turno++;
+    $('carga').style.display = 'block'; $('carga').textContent = 'Reintentando…'; $('detalle').textContent = notas.join(' · ');
+    setTimeout(function () { location.reload(); }, 15000);
+  }
+  /* Mantiene unos 20 segundos por delante y borra lo ya visto; cada vuelta se pega a la anterior sin corte. */
+  function porPartes(e, d, mal) {
+    var ms = new MediaSource(), colas = [];
+    function cola(tipo, x) {
+      var sb = ms.addSourceBuffer(tipo), q = { sb: sb, x: x, n: -1, vuelta: 0 };
+      sb.addEventListener('updateend', avanzar); sb.addEventListener('error', function () { mal('error de partes'); });
+      colas.push(q);
+    }
+    function fin(sb) { return sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : 0; }
+    function avanzar() {
+      if (ms.readyState !== 'open') { return; }
+      for (var i = 0; i < colas.length; i++) {
+        var q = colas[i], sb = q.sb;
+        try {
+          if (sb.updating) { continue; }
+          if (q.n < 0) { q.n = 0; sb.appendBuffer(q.x.cab); continue; }
+          if (sb.buffered.length && e.currentTime - sb.buffered.start(0) > 30) { sb.remove(0, e.currentTime - 10); continue; }
+          if (fin(sb) - e.currentTime > 20) { continue; }
+          if (q.n >= q.x.partes.length) { q.n = 0; q.vuelta++; sb.timestampOffset = q.vuelta * d.duracion; }
+          sb.appendBuffer(q.x.partes[q.n]); q.n++;
+        } catch (x) { if (x.name === 'QuotaExceededError') { if (e.currentTime > 3) { try { sb.remove(0, e.currentTime - 2); } catch (y) {} } } else { mal(x.name); return; } }
+      }
+    }
+    ms.addEventListener('sourceopen', function () {
+      if (colas.length) { return; }
+      try { cola(tipoV(d), d.v); cola(tipoA(d), d.a); } catch (x) { mal(x.name); return; }
+      avanzar();
+    });
+    e.src = URL.createObjectURL(ms);
+    return avanzar;
+  }
+
   function boton() {
-    conSonido = true;
-    sonido.style.display = 'none';
-    v.muted = false; v.volume = 1;
-    var p = v.play(); if (p && p.then) { p.then(null, function () {}); }
+    if (!v) { return; }
+    conSonido = true; $('sonido').style.display = 'none';
+    v.muted = false; v.volume = 1; tocar(v);
     var d = document.documentElement, f = d.requestFullscreen || d.webkitRequestFullscreen;
-    if (f && !document.fullscreenElement && !document.webkitFullscreenElement) { var r = f.call(d); if (r && r.then) { r.then(null, function () {}); } }
+    if (f && !document.fullscreenElement && !document.webkitFullscreenElement) { try { var r = f.call(d); if (r && r.then) { r.then(null, function () {}); } } catch (e) {} }
   }
-  v.addEventListener('ended', function () { if (siguiente) { poner(); } else { v.currentTime = 0; v.play(); } });
   document.addEventListener('click', boton);
   document.addEventListener('keydown', boton);
-
-  /* Vigilante: si el video se queda quieto lo empuja, y si no responde recarga la página. */
-  var ultimo = -1, quieto = 0;
-  setInterval(function () {
-    if (!actual) { return; }
-    if (v.currentTime === ultimo) {
-      quieto++;
-      if (quieto >= 6) { location.reload(); } else { v.play(); }
-    } else { quieto = 0; }
-    ultimo = v.currentTime;
-  }, 10000);
-
   revisar();
   setInterval(revisar, REVISAR);
 })();
