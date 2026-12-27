@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Pantalla</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0f1056; overflow: hidden; cursor: none; }
+  video { position: fixed; left: 0; top: 0; width: 100%; height: 100%; object-fit: contain; background: #0f1056; }
+  .aviso { position: fixed; left: 0; right: 0; text-align: center; font-family: Arial, sans-serif; font-weight: bold; color: #fcd529; }
+  #carga { top: 45%; font-size: 4vw; }
+  #sonido { top: 3%; display: none; }
+  #sonido span { display: inline-block; padding: 1vw 2.4vw; font-size: 2.2vw; border-radius: 4vw; background: #fcd529; color: #0f1056; }
+</style>
+</head>
+<body>
+<video id="v" playsinline loop></video>
+<div id="carga" class="aviso">Cargando…</div>
+<div id="sonido" class="aviso"><span>Pulsa OK para activar el sonido</span></div>
+<script>
+/* Reproduce un solo video en bucle. Lo baja completo a la memoria: no gasta datos en cada vuelta y sigue si se cae el internet.
+   Cada 10 minutos revisa version.json; si cambió, baja el video nuevo y lo pone al terminar la vuelta. JavaScript antiguo a propósito, por los navegadores de tele. */
+(function () {
+  var REVISAR = 10 * 60 * 1000;
+  var v = document.getElementById('v'), carga = document.getElementById('carga'), sonido = document.getElementById('sonido');
+  var actual = null, url = null, siguiente = null, bajando = false, conSonido = false;
+
+  function pedir(ruta, tipo, listo, falla, avance) {
+    var x = new XMLHttpRequest();
+    x.open('GET', ruta, true);
+    x.responseType = tipo;
+    x.onload = function () { if (x.status >= 200 && x.status < 300) { listo(x.response); } else { falla(); } };
+    x.onerror = falla;
+    if (avance) { x.onprogress = function (e) { if (e.lengthComputable) { avance(Math.round(100 * e.loaded / e.total)); } }; }
+    x.send();
+  }
+  function reintentar() {
+    bajando = false;
+    if (!actual) { carga.textContent = 'Sin conexión. Reintentando…'; setTimeout(revisar, 15000); }
+  }
+  function revisar() {
+    if (bajando || siguiente) { return; }
+    bajando = true;
+    pedir('version.json?t=' + new Date().getTime(), 'text', function (texto) {
+      var d;
+      try { d = JSON.parse(texto); } catch (e) { reintentar(); return; }
+      if (d.version === actual) { bajando = false; return; }
+      pedir(d.archivo + '?v=' + encodeURIComponent(d.version), 'blob', function (datos) {
+        bajando = false;
+        siguiente = { version: d.version, url: URL.createObjectURL(datos) };
+        if (actual) { v.loop = false; } else { poner(); }
+      }, reintentar, function (p) { if (!actual) { carga.textContent = 'Cargando ' + p + ' %'; } });
+    }, reintentar);
+  }
+  function poner() {
+    var viejo = url;
+    url = siguiente.url; actual = siguiente.version; siguiente = null;
+    v.loop = true; v.src = url;
+    carga.style.display = 'none';
+    tocar();
+    if (viejo) { setTimeout(function () { URL.revokeObjectURL(viejo); }, 5000); }
+  }
+  function tocar() {
+    v.muted = false;
+    var p = v.play();
+    if (p && p.then) {
+      p.then(function () { sonido.style.display = 'none'; }, function () {
+        if (!conSonido) { sonido.style.display = 'block'; }
+        v.muted = true; var q = v.play(); if (q && q.then) { q.then(null, function () {}); }
+      });
+    }
+  }
+  function boton() {
+    conSonido = true;
+    sonido.style.display = 'none';
+    v.muted = false; v.volume = 1;
+    var p = v.play(); if (p && p.then) { p.then(null, function () {}); }
+    var d = document.documentElement, f = d.requestFullscreen || d.webkitRequestFullscreen;
+    if (f && !document.fullscreenElement && !document.webkitFullscreenElement) { var r = f.call(d); if (r && r.then) { r.then(null, function () {}); } }
+  }
+  v.addEventListener('ended', function () { if (siguiente) { poner(); } else { v.currentTime = 0; v.play(); } });
+  document.addEventListener('click', boton);
+  document.addEventListener('keydown', boton);
+
+  /* Vigilante: si el video se queda quieto lo empuja, y si no responde recarga la página. */
+  var ultimo = -1, quieto = 0;
+  setInterval(function () {
+    if (!actual) { return; }
+    if (v.currentTime === ultimo) {
+      quieto++;
+      if (quieto >= 6) { location.reload(); } else { v.play(); }
+    } else { quieto = 0; }
+    ultimo = v.currentTime;
+  }, 10000);
+
+  revisar();
+  setInterval(revisar, REVISAR);
+})();
+</script>
+</body>
+</html>
